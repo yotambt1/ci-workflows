@@ -1,0 +1,131 @@
+# Reusable: build an image, scan it, generate an SBOM, and on the default branch
+# push it to GHCR, sign it with cosign (keyless) and attach build provenance.
+name: docker
+
+on:
+  workflow_call:
+    inputs:
+      context:
+        type: string
+        default: "."
+      image-name:
+        description: Image name under ghcr.io/<owner>/ (defaults to the repo name)
+        type: string
+        default: ""
+      push:
+        description: Push/sign/attest (normally only on the default branch)
+        type: boolean
+        default: false
+      fail-on-severity:
+        description: Trivy severities that fail the build
+        type: string
+        default: CRITICAL,HIGH
+    outputs:
+      image:
+        value: ${{ jobs.build.outputs.image }}
+      digest:
+        value: ${{ jobs.build.outputs.digest }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write          # push to GHCR
+      id-token: write          # keyless cosign signing + provenance
+      attestations: write
+      security-events: write   # upload Trivy results to code scanning
+    outputs:
+      image: ${{ steps.vars.outputs.image }}
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - id: vars
+        run: |
+          name="${{ inputs.image-name }}"
+          [ -z "$name" ] && name="${GITHUB_REPOSITORY#*/}"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/${name}" >> "$GITHUB_OUTPUT"
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ steps.vars.outputs.image }}
+          tags: |
+            type=sha,format=short
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        if: inputs.push
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build (load locally for scanning)
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ inputs.context }}
+          load: true
+          tags: local-scan:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Scan with Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: local-scan:${{ github.sha }}
+          severity: ${{ inputs.fail-on-severity }}
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Trivy SARIF for the Security tab
+        if: always() && inputs.push
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: local-scan:${{ github.sha }}
+          format: sarif
+          output: trivy.sarif
+          ignore-unfixed: true
+      - uses: github/codeql-action/upload-sarif@v4
+        if: always() && inputs.push && hashFiles('trivy.sarif') != ''
+        with:
+          sarif_file: trivy.sarif
+
+      - name: SBOM (SPDX)
+        uses: anchore/sbom-action@v0.24.4
+        with:
+          image: local-scan:${{ github.sha }}
+          format: spdx-json
+          output-file: sbom.spdx.json
+
+      - id: build
+        name: Push
+        if: inputs.push
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ inputs.context }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+
+      - uses: sigstore/cosign-installer@v4.1.4
+        if: inputs.push
+      - name: Sign image (keyless, GitHub OIDC)
+        if: inputs.push
+        run: cosign sign --yes "${{ steps.vars.outputs.image }}@${{ steps.build.outputs.digest }}"
+
+      - name: Build provenance attestation
+        if: inputs.push
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ steps.vars.outputs.image }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true

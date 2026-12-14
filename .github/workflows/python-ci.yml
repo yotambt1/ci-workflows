@@ -1,0 +1,48 @@
+# Reusable: lint + test a Python project with coverage.
+name: python-ci
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        type: string
+        default: "."
+      python-version:
+        type: string
+        default: "3.12"
+      requirements:
+        description: File with test dependencies
+        type: string
+        default: requirements-dev.txt
+      min-coverage:
+        description: Fail if total coverage is below this (0 = off)
+        type: number
+        default: 0
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ inputs.python-version }}
+          cache: pip
+          cache-dependency-path: ${{ inputs.working-directory }}/${{ inputs.requirements }}
+      - run: pip install -r "${{ inputs.requirements }}" ruff pytest-cov
+      - name: Lint
+        run: ruff check --output-format=github .
+      - name: Test
+        run: pytest -q --cov=. --cov-report=term --cov-report=xml --cov-fail-under=${{ inputs.min-coverage }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: coverage-${{ github.job }}-${{ strategy.job-index }}
+          path: ${{ inputs.working-directory }}/coverage.xml
+          if-no-files-found: ignore

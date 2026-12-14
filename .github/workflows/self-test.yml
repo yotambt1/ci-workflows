@@ -1,0 +1,52 @@
+# Uses every reusable workflow in this repo against example/, so a broken
+# workflow fails here before anyone else's pipeline depends on it.
+name: self-test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  actionlint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Lint all workflows
+        run: |
+          bash <(curl -sSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash) 1.7.12
+          ./actionlint -color
+
+  python:
+    uses: ./.github/workflows/python-ci.yml
+    with:
+      working-directory: example/app
+      min-coverage: 80
+
+  helm:
+    uses: ./.github/workflows/helm.yml
+    with:
+      chart: example/chart
+      values-files: example/chart/values.yaml example/chart/values-prod.yaml
+
+  terraform:
+    uses: ./.github/workflows/terraform.yml
+    with:
+      working-directory: example/terraform
+
+  docker:
+    needs: python
+    uses: ./.github/workflows/docker.yml
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      security-events: write
+    with:
+      context: example/app
+      image-name: ci-workflows-example
+      push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}

@@ -1,0 +1,45 @@
+# Reusable: lint a Helm chart, render it with each values file and validate the output.
+name: helm
+
+on:
+  workflow_call:
+    inputs:
+      chart:
+        type: string
+        required: true
+      values-files:
+        description: Space-separated values files to render with (empty = chart defaults)
+        type: string
+        default: ""
+      kubernetes-version:
+        type: string
+        default: "1.33.0"
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v5
+      - name: helm lint + template + kubeconform
+        env:
+          CHART: ${{ inputs.chart }}
+          VALUES: ${{ inputs.values-files }}
+          KUBE_VERSION: ${{ inputs.kubernetes-version }}
+        run: |
+          curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz | tar xz
+          helm lint "$CHART"
+          if [ -z "$VALUES" ]; then
+            helm template release "$CHART" > rendered.yaml
+          else
+            : > rendered.yaml
+            for f in $VALUES; do
+              helm lint "$CHART" -f "$f"
+              helm template release "$CHART" -f "$f" >> rendered.yaml
+              echo "---" >> rendered.yaml
+            done
+          fi
+          ./kubeconform -strict -summary -kubernetes-version "$KUBE_VERSION" rendered.yaml
